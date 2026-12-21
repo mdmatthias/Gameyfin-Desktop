@@ -76,6 +76,9 @@ On first launch, enter the URL of your Gameyfin instance in the **Settings** tab
 * The native library UI (**Settings → Library**) only lets you browse and play your Gameyfin libraries, but it's much
   more gamepad friendly. You can switch between the shelf and the classic grid, the 3D box and the classic game page,
   and set the shelf size and number of games per page.
+* The native library uses Gameyfin's public API and needs Gameyfin 2.6.0 or newer (the web view works with older
+  servers). After you log in once, the app creates a personal access token for itself ("Gameyfin Desktop (your computer name)",
+  visible in your Gameyfin profile); you can also paste your own in **Settings → Library**.
 * For the full Gameyfin website (e.g. for administration), turn the native library UI off or use the **Web view**
   button. The gamepad works there too, but it can be a bit funky.
 * Data (settings, history, login session, cache) is stored in `~/.local/share/Gameyfin/Gameyfin/` on Linux and

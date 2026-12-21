@@ -122,6 +122,16 @@
     <url type="bugtracker">https://github.com/mdmatthias/Gameyfin-Desktop/issues</url>
     <content_rating type="oars-1.1"/>
     <releases>
+         <release version="2.15.0" date="2026-12-21">
+            <description>
+                <ul>
+                    <li>Native library now uses Gameyfin's public API, which makes loading and downloading more reliable. It needs Gameyfin 2.6.0 or newer; the web view still works with older servers</li>
+                    <li>Log in once: the app then creates its own API token, so later starts load the library without the web page. You can also paste your own token in Settings &gt; Library</li>
+                    <li>Fix covers not loading beyond the first row until you scroll</li>
+                    <li>Downloads also work with download providers that hand out an external link</li>
+                </ul>
+            </description>
+        </release>
          <release version="2.14.1" date="2026-12-21">
             <description>
                 <ul>
