@@ -442,6 +442,68 @@ class TestGameyfinWindow:
                 instances[0].finished.emit(None, "connection refused")
         mock_dialog_cls.assert_not_called()
 
+    def test_update_found_while_minimized_notifies_and_waits_for_the_window(
+            self, qtbot, mock_umu_database, mock_settings):
+        window = self._make_window(qtbot, mock_umu_database, mock_settings)
+        window.tray = MagicMock()
+        release = {"tag_name": "v9.9.9", "assets": []}
+        fake_cls, instances = self._make_fake_check_worker(release=release)
+        with patch("gameyfin_frontend.gameyfin_window.UpdateCheckWorker", fake_cls), \
+             patch("gameyfin_frontend.gameyfin_window.UpdateDialog") as mock_dialog_cls:
+            window._on_load_finished(True)
+            instances[0].finished.emit(release, "")
+
+            window.tray.show_notification.assert_called_once()
+            args, kwargs = window.tray.show_notification.call_args
+            assert "9.9.9" in args[1]
+            assert kwargs["on_click"] == window.show_main_tab
+            mock_dialog_cls.assert_not_called()
+
+            window.show()
+            qtbot.waitUntil(lambda: mock_dialog_cls.return_value.open.called, timeout=2000)
+
+        mock_dialog_cls.assert_called_once_with(window, window.settings, release=release)
+        assert window._pending_startup_dialogs == {}
+
+    def test_update_found_while_visible_opens_no_notification(
+            self, qtbot, mock_umu_database, mock_settings):
+        window = self._make_window(qtbot, mock_umu_database, mock_settings)
+        window.tray = MagicMock()
+        window.show()
+        with patch("gameyfin_frontend.gameyfin_window.UpdateDialog"):
+            window._on_startup_update_check({"tag_name": "v9.9.9", "assets": []}, "")
+
+        window.tray.show_notification.assert_not_called()
+
+    def test_gl32_prompt_waits_for_the_window(self, qtbot, mock_umu_database, mock_settings):
+        window = self._make_window(qtbot, mock_umu_database, mock_settings)
+        # The test window's own page load must not run the startup checks again
+        window._initial_load_complete = True
+        with patch("gameyfin_frontend.gameyfin_window.missing_gl32_drivers", return_value=["gl32"]), \
+             patch("gameyfin_frontend.gameyfin_window.Gl32DriverDialog") as mock_dialog_cls:
+            window._check_gl32_drivers_on_startup()
+            mock_dialog_cls.assert_not_called()
+
+            window.show()
+            qtbot.waitUntil(lambda: mock_dialog_cls.return_value.open.called, timeout=2000)
+
+        mock_dialog_cls.assert_called_once_with(["gl32"], window, window.settings)
+
+    def test_manual_check_shows_the_window_and_replaces_a_waiting_dialog(
+            self, qtbot, mock_umu_database, mock_settings):
+        window = self._make_window(qtbot, mock_umu_database, mock_settings)
+        with patch("gameyfin_frontend.gameyfin_window.UpdateDialog") as mock_dialog_cls:
+            window._on_startup_update_check({"tag_name": "v9.9.9", "assets": []}, "")
+            assert "update" in window._pending_startup_dialogs
+
+            window.check_for_updates()
+            qtbot.wait(50)
+
+        assert window.isVisible()
+        # Only the manual dialog, which runs its own check
+        mock_dialog_cls.assert_called_once_with(window, window.settings)
+        mock_dialog_cls.return_value.open.assert_called_once()
+
     def test_result_handler_does_not_drop_the_running_worker(self, qtbot, mock_umu_database, mock_settings):
         """Clearing the reference inline would delete a still-running QThread."""
         window = self._make_window(qtbot, mock_umu_database, mock_settings)
@@ -696,6 +758,33 @@ class TestNativeLibraryUI:
             window._probe_native_ui()
 
         assert calls == [1]
+
+    @pytest.mark.parametrize("created", [True, False], ids=["token", "error"])
+    def test_window_torn_down_during_token_creation(self, qtbot, mock_umu_database,
+                                                    native_settings, created):
+        """The call waits in a nested event loop, in which the window may go away."""
+        from PyQt6 import sip
+        from PyQt6.QtCore import QUrl
+        from gameyfin_frontend.services.webview_rpc import WebViewRpcError
+        window = self._make_native_window(qtbot, mock_umu_database, native_settings)
+        library = window.library_browser
+
+        def provision(_rpc):
+            library.setParent(None)  # keep it alive to check it is not used
+            sip.delete(window.main_stack)
+            if not created:
+                raise WebViewRpcError("returned no result from the web view")
+            return "gf_pat_late"
+
+        with patch.object(type(window.browser), "url", return_value=QUrl("http://localhost:8080/")), \
+             patch("gameyfin_frontend.gameyfin_window.provision_token", side_effect=provision), \
+             patch.object(library, "refresh") as mock_refresh:
+            window._try_provision_api_token()  # must not raise
+
+        mock_refresh.assert_not_called()
+        # A token the server did create is kept rather than orphaned
+        assert native_settings.values.get("GF_API_TOKEN") == ("gf_pat_late" if created else None)
+        library.deleteLater()
 
     def test_stored_token_loads_without_the_page(self, qtbot, mock_umu_database, native_settings):
         """With a token the library is fetched even on the login page."""

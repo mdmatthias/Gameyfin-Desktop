@@ -49,12 +49,20 @@ class TestGameyfinTray:
 
     def test_tray_menu_has_actions(self, tray):
         actions = tray.menu.actions()
-        # 4 actions + 1 separator = 5 items
-        assert len(actions) == 5
+        # 5 actions + 1 separator = 6 items
+        assert len(actions) == 6
         assert actions[0].text() == "Gameyfin"
         assert actions[1].text() == "Downloads"
         assert actions[2].text() == "Settings"
-        assert actions[4].text() == "Quit"
+        assert actions[3].text() == "Check for Updates"
+        assert actions[5].text() == "Quit"
+
+    def test_registers_itself_with_the_window(self, tray):
+        assert tray.window.tray is tray
+
+    def test_update_action_checks_for_updates(self, tray):
+        tray.update_action.trigger()
+        tray.window.check_for_updates.assert_called_once()
 
     def test_tray_has_tooltip(self, tray):
         assert tray.tray.toolTip() == "Gameyfin"
@@ -93,7 +101,9 @@ class TestGameyfinTray:
         tray.window.hide.assert_not_called()
         tray.window.show_main_tab.assert_not_called()
 
-    def test_quit_app_hides_tray(self, tray):
+    def test_quit_app_hides_tray(self, tray, monkeypatch):
+        # A real exit() would end every event loop the following tests start
+        monkeypatch.setattr(tray.app, 'exit', MagicMock())
         tray.quit_app()
         assert not tray.tray.isVisible()
 
@@ -137,3 +147,23 @@ class TestShowNotification:
         tray.tray.showMessage = msg_box
         tray.show_notification("Title", "Message", enabled_key="GF_DOWNLOAD_NOTIFICATIONS")
         msg_box.assert_called_once()
+
+    def test_click_runs_the_notifications_action_once(self, tray):
+        tray.tray.showMessage = MagicMock()
+        action = MagicMock()
+        tray.show_notification("Update", "Click", on_click=action)
+
+        tray.tray.messageClicked.emit()
+        tray.tray.messageClicked.emit()
+
+        action.assert_called_once()
+
+    def test_a_later_notification_replaces_the_click_action(self, tray):
+        tray.tray.showMessage = MagicMock()
+        action = MagicMock()
+        tray.show_notification("Update", "Click", on_click=action)
+        tray.show_notification("Download finished", "Game")
+
+        tray.tray.messageClicked.emit()
+
+        action.assert_not_called()

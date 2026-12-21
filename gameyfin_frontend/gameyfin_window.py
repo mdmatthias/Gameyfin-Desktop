@@ -1,8 +1,9 @@
 import logging
 import os
 import sys
-from typing import Any
+from typing import Any, Callable
 
+from PyQt6 import sip
 from PyQt6.QtWidgets import (QMainWindow, QFileDialog, QTabWidget, QApplication, QTabBar,
                              QStackedWidget, QVBoxLayout, QWidget)
 from PyQt6.QtGui import QCloseEvent, QDesktopServices
@@ -400,6 +401,11 @@ class GameyfinWindow(QMainWindow):
         self._position_overlay()
         self._initial_load_complete = False
         self._update_check_worker = None
+        # Set by GameyfinTray once it exists (for notifications)
+        self.tray: Any = None
+        # Startup dialogs found while the window was hidden (started minimized
+        # to the tray), opened the first time it is shown: key -> factory
+        self._pending_startup_dialogs: dict[str, Callable[[], Any]] = {}
         # Threads that would not stop in time; kept referenced so they are never
         # garbage collected while still running (only reachable at shutdown)
         self._retired_workers: list[Any] = []
@@ -696,26 +702,31 @@ class GameyfinWindow(QMainWindow):
         # not start a second one (that would create two tokens)
         self._provisioning_token = True
         try:
-            token = provision_token(self.webview_rpc)
-        except GameyfinAuthError as e:
-            logger.debug("Not logged in yet, cannot create an API token: %s", e)
-            self.show_login_view()
-            self._native_probe_timer.start()
-            return
+            token, error = provision_token(self.webview_rpc), None
         except (GameyfinApiError, WebViewRpcError, RuntimeError) as e:
-            # Polled every few seconds: log each distinct failure only once
-            if str(e) != self._last_token_error:
-                self._last_token_error = str(e)
-                logger.warning("Could not create a Gameyfin API token: %s", e)
-            self.show_login_view()
-            self._native_probe_timer.start()
-            return
+            token, error = None, e
         finally:
             self._provisioning_token = False
 
-        self._last_token_error = ""
+        if token is not None:
+            self._last_token_error = ""
+            self.api_token_store.save(token)
+        if sip.isdeleted(self.main_stack):
+            return  # The window was torn down while the call waited
+
+        if isinstance(error, GameyfinAuthError):
+            logger.debug("Not logged in yet, cannot create an API token: %s", error)
+        elif error is not None:
+            # Polled every few seconds: log each distinct failure only once
+            if str(error) != self._last_token_error:
+                self._last_token_error = str(error)
+                logger.warning("Could not create a Gameyfin API token: %s", error)
+        if error is not None:
+            self.show_login_view()
+            self._native_probe_timer.start()
+            return
+
         self._token_unverified = True
-        self.api_token_store.save(token)
         self.library_browser.refresh()
 
     def _current_auth_key(self) -> tuple[str, str | None]:
@@ -905,13 +916,13 @@ class GameyfinWindow(QMainWindow):
         Flatpak doesn't fetch the GL32 extension for an app installed from a
         ``.flatpak`` bundle, which breaks 32-bit games unless WOW64 is on.
         """
-        if int(self.settings.get("GF_SKIP_GL32_CHECK", 0) or 0) or not self.isVisible():
+        if int(self.settings.get("GF_SKIP_GL32_CHECK", 0) or 0):
             return
         missing = missing_gl32_drivers()
         if not missing:
             return
         logger.warning("Missing 32-bit GL drivers: %s", ", ".join(missing))
-        self._open_startup_dialog(Gl32DriverDialog(missing, self, self.settings))
+        self._show_startup_dialog("gl32", lambda: Gl32DriverDialog(missing, self, self.settings))
 
     @pyqtSlot(object, str)
     def _on_startup_update_check(self, release, error: str) -> None:
@@ -921,12 +932,44 @@ class GameyfinWindow(QMainWindow):
         # process ("QThread: Destroyed while thread is still running").
         QTimer.singleShot(0, self._release_update_check_worker)
 
-        if error or not release or not self.isVisible():
+        if error or not release:
             return
         latest = release.get("tag_name", "").lstrip("vV")
         if compare_versions(latest, get_current_version()) <= 0:
             return
-        self._open_startup_dialog(UpdateDialog(self, self.settings, release=release))
+        logger.info("Gameyfin Desktop %s is available (running %s)", latest, get_current_version())
+        if not self.isVisible() and self.tray is not None:
+            # Started minimized: tell the user, the dialog waits for the window
+            self.tray.show_notification(
+                "Update available",
+                f"Gameyfin Desktop {latest} is available. Click to update.",
+                on_click=self.show_main_tab,
+            )
+        self._show_startup_dialog(
+            "update", lambda: UpdateDialog(self, self.settings, release=release))
+
+    def check_for_updates(self) -> None:
+        """Show the window and open the update dialog, which checks GitHub itself."""
+        # This dialog replaces a startup one still waiting for the window
+        self._pending_startup_dialogs.pop("update", None)
+        self.show()
+        self.activateWindow()
+        self._open_startup_dialog(UpdateDialog(self, self.settings))
+
+    def _show_startup_dialog(self, key: str, factory: Callable[[], Any]) -> None:
+        """Open a startup dialog now, or once the window is shown if it is hidden."""
+        if self.isVisible():
+            self._open_startup_dialog(factory())
+        else:
+            self._pending_startup_dialogs[key] = factory
+
+    def _open_pending_startup_dialogs(self) -> None:
+        """Open the startup dialogs that waited for the window to be shown."""
+        if not self.isVisible():
+            return
+        pending, self._pending_startup_dialogs = self._pending_startup_dialogs, {}
+        for factory in pending.values():
+            self._open_startup_dialog(factory())
 
     def _open_startup_dialog(self, dialog: Any) -> None:
         """Show a dialog window-modally without blocking in ``exec()``.
@@ -973,6 +1016,9 @@ class GameyfinWindow(QMainWindow):
         self._refresh_theme_colors()
         if not self._initial_load_complete:
             self._loading_overlay.show_overlay()
+        if self._pending_startup_dialogs:
+            # After the show has finished, so the dialogs open over the window
+            QTimer.singleShot(0, self._open_pending_startup_dialogs)
 
     def _refresh_theme_colors(self) -> None:
         """Recompute palette-derived label colours across the UI."""
