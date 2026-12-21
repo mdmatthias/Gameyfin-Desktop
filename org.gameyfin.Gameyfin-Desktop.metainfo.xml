@@ -122,6 +122,13 @@
     <url type="bugtracker">https://github.com/mdmatthias/Gameyfin-Desktop/issues</url>
     <content_rating type="oars-1.1"/>
     <releases>
+         <release version="2.14.1" date="2026-12-21">
+            <description>
+                <ul>
+                    <li>(Linux) Proton tab: pressing A (or Enter) on an installed Proton build now jumps to the Remove button and keeps that build selected, so it can be removed with a gamepad</li>
+                </ul>
+            </description>
+        </release>
          <release version="2.14.0" date="2026-10-23">
             <description>
                 <ul>
