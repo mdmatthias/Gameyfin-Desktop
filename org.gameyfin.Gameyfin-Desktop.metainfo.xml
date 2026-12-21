@@ -122,6 +122,15 @@
     <url type="bugtracker">https://github.com/mdmatthias/Gameyfin-Desktop/issues</url>
     <content_rating type="oars-1.1"/>
     <releases>
+         <release version="2.15.1" date="2026-12-21">
+            <description>
+                <ul>
+                    <li>Fix no update being offered when the app starts minimized to the tray: a tray notification now announces it, and the update dialog opens when you open the window</li>
+                    <li>New "Check for Updates" entry in the tray menu</li>
+                    <li>(Linux) The 32-bit GL driver prompt is no longer skipped when the app starts minimized</li>
+                </ul>
+            </description>
+        </release>
          <release version="2.15.0" date="2026-12-21">
             <description>
                 <ul>
