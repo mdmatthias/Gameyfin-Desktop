@@ -60,6 +60,7 @@ class ProtonManagerWidget(QWidget):
         self.installed_list = QListWidget()
         self.installed_list.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.installed_list.currentItemChanged.connect(self._update_buttons)
+        self.installed_list.itemActivated.connect(self._on_installed_activated)
         layout.addWidget(self.installed_list, 1)
 
         self.remove_button = QPushButton("Remove Selected")
@@ -151,6 +152,16 @@ class ProtonManagerWidget(QWidget):
     def _selected_installed_path(self) -> str | None:
         item = self.installed_list.currentItem()
         return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def _on_installed_activated(self, item: QListWidgetItem) -> None:
+        """Move focus to the Remove button, keeping *item* selected.
+
+        Leaving the list with the D-pad means pressing down past its last row,
+        which also moves the selection there; activating a row (A on a gamepad,
+        Enter, double-click) is the way out that keeps the chosen build.
+        """
+        if item.data(Qt.ItemDataRole.UserRole) and self.remove_button.isEnabled():
+            self.remove_button.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _remove_selected(self) -> None:
         path = self._selected_installed_path()

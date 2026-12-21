@@ -323,6 +323,23 @@ class TestProtonManagerWidget:
         assert not build.exists()
         assert not widget.remove_button.isEnabled()
 
+    def test_activating_build_focuses_remove_button(self, qtbot, compat_dirs):
+        from gameyfin_frontend.widgets.proton_manager import ProtonManagerWidget
+        native, _ = compat_dirs
+        _make_build(native, "GE-Proton10-8")
+        _make_build(native, "GE-Proton10-9")
+        widget = ProtonManagerWidget()
+        qtbot.addWidget(widget)
+        widget.show()
+        widget.activateWindow()
+        widget.installed_list.setFocus()
+
+        widget.installed_list.setCurrentRow(0)
+        chosen = widget.installed_list.currentItem()
+        widget.installed_list.itemActivated.emit(chosen)
+        qtbot.waitUntil(lambda: widget.remove_button.hasFocus())
+        assert widget.installed_list.currentItem() is chosen
+
     def test_settings_default_combo_refreshes_and_saves(self, qtbot, compat_dirs, fresh_settings, monkeypatch):
         from gameyfin_frontend.settings_widget import SettingsWidget
         native, _ = compat_dirs
