@@ -45,31 +45,28 @@ PROGRESS_SIGNAL_INTERVAL = 0.1
 COLOR_STATUS_DOWNLOADING = "#3498DB"
 COLOR_STATUS_INSTALLING = "#E67E22"
 
-# --- Native library UI (Gameyfin server API) ---
-# Vaadin Hilla RPC prefix: POST <prefix>/<Endpoint>/<method>
-HILLA_PREFIX = "/connect"
+# --- Native library UI (Gameyfin public REST API) ---
+# Public API base path; every call authenticates with a personal access token
+API_PREFIX = "/v1"
+API_KEY_HEADER = "X-API-Key"
 
-# Game IDs per GameEndpoint.getByIds request when loading full game details
-GAME_DETAILS_BATCH_SIZE = 200
-
-# REST artwork paths keyed by ImageDto.type as returned by the server
-IMAGE_PATHS = {
-    "COVER": "/images/cover",
-    "HEADER": "/images/header",
-    "SCREENSHOT": "/images/screenshot",
-}
-
-# Game download path template (query param: provider=<key>)
-DOWNLOAD_PATH = "/download/{game_id}"
+# Largest page size the public API accepts for paged listings
+API_PAGE_SIZE = 200
 
 # HTTP timeout for API calls (seconds)
 API_TIMEOUT = 20
 
-# CSRF cookie/header names used by Hilla (Spring variant first, Vaadin fallback)
-SPRING_CSRF_COOKIE = "XSRF-TOKEN"
-SPRING_CSRF_HEADER = "X-XSRF-TOKEN"
-VAADIN_CSRF_COOKIE = "csrfToken"
-VAADIN_CSRF_HEADER = "X-CSRF-Token"
+# Vaadin Hilla RPC prefix (POST <prefix>/<Endpoint>/<method>). Only used once,
+# inside the logged-in web view, to create the personal access token.
+HILLA_PREFIX = "/connect"
+
+# Name of the personal access token the app creates for itself; the host name
+# is appended so tokens from several machines can be told apart (max 100 chars)
+API_TOKEN_NAME = "Gameyfin Desktop"
+
+# Delay before requesting the covers on screen, so the grid has been laid out
+# and bursts of triggers (show, resize, scroll) coalesce into one pass
+COVER_LOAD_DELAY_MS = 30
 
 # Cover tile size in the native library grid
 COVER_TILE_WIDTH = 180

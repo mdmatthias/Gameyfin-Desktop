@@ -16,18 +16,17 @@ import os
 import signal
 import sys
 
-from PyQt6.QtCore import QProcess, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QProcess, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QIcon, QImage, QKeyEvent, QPixmap
 from PyQt6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel,
                              QLineEdit, QListWidget, QListWidgetItem,
                              QMessageBox, QPushButton, QStackedWidget,
                              QVBoxLayout, QWidget)
 
-from ..config import (COVER_TILE_HEIGHT, COVER_TILE_WIDTH, LIBRARY_PAGE_SIZE,
-                      SHELF_SCALE_DEFAULT, STOP_GAME_GRACE_MS)
+from ..config import (COVER_LOAD_DELAY_MS, COVER_TILE_HEIGHT, COVER_TILE_WIDTH,
+                      LIBRARY_PAGE_SIZE, SHELF_SCALE_DEFAULT, STOP_GAME_GRACE_MS)
 from ..services.gameyfin_api import (DownloadProvider, Game, GameyfinApiClient,
-                                     GameyfinApiError, GameyfinAuthError,
-                                     GameyfinConnectionError, Library)
+                                     Library)
 from ..services.game_launcher import launch_script, stop_game
 from ..services.image_cache import ImageCache
 from ..services.installed_games import InstalledGame, InstalledGamesService
@@ -81,8 +80,6 @@ class LibraryBrowserWidget(QWidget):
         self._worker: ApiCallWorker | None = None
         # Set when a refresh is asked for while one is still in flight
         self._refresh_pending = False
-        # True while an in-page fetch waits in its nested event loop
-        self._in_page_refresh = False
         # image id -> grid item still waiting for its cover
         self._pending_covers: dict[int, QListWidgetItem] = {}
         # Rendered shelf spines, so filtering and paging don't redraw them
@@ -105,6 +102,14 @@ class LibraryBrowserWidget(QWidget):
 
         self.image_cache.ready.connect(self._on_cover_ready)
         self.image_cache.failed.connect(self._on_cover_failed)
+
+        # Which tiles are on screen is only known once the grid has been laid
+        # out at its real size, so cover requests are deferred past Qt's
+        # (delayed) item layout and coalesced when several triggers fire.
+        self._cover_timer = QTimer(self)
+        self._cover_timer.setSingleShot(True)
+        self._cover_timer.setInterval(COVER_LOAD_DELAY_MS)
+        self._cover_timer.timeout.connect(self._load_visible_covers)
 
         self._build_ui()
 
@@ -203,7 +208,9 @@ class LibraryBrowserWidget(QWidget):
         self.grid.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.grid.itemActivated.connect(self._open_item)
         self.grid.itemClicked.connect(self._open_item)
-        self.grid.verticalScrollBar().valueChanged.connect(lambda _: self._load_visible_covers())
+        self.grid.verticalScrollBar().valueChanged.connect(lambda _: self._schedule_cover_load())
+        # The viewport, not this widget, has the final size after a resize
+        self.grid.viewport().installEventFilter(self)
         self.bookcase = BookcaseFrame(self.grid)
         grid_layout.addWidget(self.bookcase, 1)
         self.shelf_mode = False
@@ -236,7 +243,7 @@ class LibraryBrowserWidget(QWidget):
         for row in range(self.grid.count()):
             item = self.grid.item(row)
             item.setSizeHint(self._item_size(self.game_by_id(item.data(GAME_ID_ROLE))))
-        self._load_visible_covers()
+        self._schedule_cover_load()
 
     def set_shelf_scale(self, percent: int) -> None:
         """Resize the shelf view to *percent* of its normal size."""
@@ -285,6 +292,9 @@ class LibraryBrowserWidget(QWidget):
         # Prefixes may have been installed or deleted while we were hidden
         if self.games:
             self.refresh_installed()
+        # The grid is usually filled while hidden behind the web view, when
+        # nothing is "on screen" yet: request the covers now that it is
+        self._schedule_cover_load()
 
     def refresh_theme_colors(self) -> None:
         """Re-apply palette-derived colours after the theme changed."""
@@ -298,20 +308,15 @@ class LibraryBrowserWidget(QWidget):
     # ------------------------------------------------------------------
 
     def refresh(self) -> None:
-        """(Re)load libraries, games and download providers.
-
-        Calls that run inside the web view have to be made from the GUI thread —
-        they only block the renderer, so the interface stays responsive. The direct
-        HTTP fallback would block, so that one goes to a worker thread.
-        """
-        if self._in_page_refresh or (self._worker is not None and self._worker.isRunning()):
+        """(Re)load libraries, games and download providers on a worker thread."""
+        if self._worker is not None and self._worker.isRunning():
             # Queue it instead of dropping it: the request that arrives while a
             # fetch is winding down is usually the one made right after login.
             self._refresh_pending = True
             return
 
         if self.offline:
-            # A fetch here would block the GUI thread until it times out
+            # A cheap reachability ping decides; a full fetch would only time out
             self.status_label.setText("Offline: checking whether the server is back…")
             self.reconnect_requested.emit()
             return
@@ -319,18 +324,23 @@ class LibraryBrowserWidget(QWidget):
         self.status_label.setText("Loading library…")
         self.refresh_button.setEnabled(False)
 
-        transport = getattr(self.api_client, "rpc_transport", None)
-        if transport is not None and transport.available():
-            self._refresh_in_page()
-            return
-
         self._worker = ApiCallWorker(self._fetch_bundle)
         self._worker.result_ready.connect(self._on_bundle_loaded)
-        self._worker.auth_required.connect(self.set_online)
-        self._worker.auth_required.connect(self.login_required.emit)
+        self._worker.auth_required.connect(self._on_auth_required)
         self._worker.unreachable.connect(self.go_offline)
         self._worker.finished.connect(self._release_worker)
         self._worker.start()
+
+    def is_loading(self) -> bool:
+        """Return True while a fetch is in flight."""
+        return self._worker is not None and self._worker.isRunning()
+
+    def _on_auth_required(self) -> None:
+        """The API token is missing or was rejected."""
+        # The server answered, so it is reachable again
+        self.set_online()
+        self.status_label.setText("Waiting for login…")
+        self.login_required.emit()
 
     def _release_worker(self) -> None:
         """Drop the finished fetch thread once it has left ``run()``.
@@ -349,48 +359,11 @@ class LibraryBrowserWidget(QWidget):
             # Deferred so this returns before the next fetch starts
             QTimer.singleShot(0, self.refresh)
 
-    def _refresh_in_page(self) -> None:
-        """Fetch through the web view on this thread and populate the grid.
-
-        The fetch waits in a nested event loop, so timers and signals can ask
-        for another refresh meanwhile. Those are queued rather than started
-        inside it: a nested fetch would finish first, and the outer, older one
-        would then overwrite its result.
-        """
-        self._in_page_refresh = True
-        try:
-            self._do_refresh_in_page()
-        finally:
-            self._in_page_refresh = False
-        if self._refresh_pending:
-            self._refresh_pending = False
-            QTimer.singleShot(0, self.refresh)
-
-    def _do_refresh_in_page(self) -> None:
-        try:
-            result = self._fetch_bundle()
-        except GameyfinAuthError as e:
-            logger.debug("Library fetch not authorized: %s", e)
-            self.refresh_button.setEnabled(True)
-            self.set_online()
-            self.status_label.setText("Waiting for login…")
-            self.login_required.emit()
-            return
-        except GameyfinConnectionError as e:
-            self.refresh_button.setEnabled(True)
-            self.go_offline(str(e))
-            return
-        except GameyfinApiError as e:
-            self.refresh_button.setEnabled(True)
-            self.status_label.setText(str(e))
-            return
-
-        self._on_bundle_loaded(result, "")
-
     def _fetch_bundle(self) -> tuple[list[Library], list[Game], list[DownloadProvider]]:
         """Fetch everything the grid needs in one worker run."""
+        names = self.api_client.get_display_names()
         libraries = self.api_client.get_libraries()
-        games = self.api_client.get_games()
+        games = self.api_client.get_games(names)
         providers = self.api_client.get_download_providers()
         return libraries, games, providers
 
@@ -683,7 +656,7 @@ class LibraryBrowserWidget(QWidget):
 
         self._update_status(len(games), start, len(page_games))
         self._update_paging_controls(total_pages)
-        self._load_visible_covers()
+        self._schedule_cover_load()
 
     def _update_status(self, filtered: int, start: int, shown: int) -> None:
         """Set the status line to describe what the current page holds."""
@@ -740,8 +713,22 @@ class LibraryBrowserWidget(QWidget):
                 return game
         return None
 
+    def _schedule_cover_load(self) -> None:
+        """Request the on-screen covers once the grid layout has settled."""
+        self._cover_timer.start()
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # type: ignore[override]
+        """Load covers exposed when the grid viewport changes size."""
+        if event.type() == QEvent.Type.Resize and obj is self.grid.viewport():
+            self._schedule_cover_load()
+        return super().eventFilter(obj, event)
+
     def _load_visible_covers(self) -> None:
         """Request covers for the tiles currently on screen."""
+        if not self.grid.isVisible():
+            # Geometry of a hidden grid is stale; showEvent schedules a load
+            return
+        self.grid.doItemsLayout()  # make visualItemRect reflect the current size
         viewport = self.grid.viewport().rect()
         covers = {g.cover.id: g.cover for g in self.games if g.cover}
 
@@ -839,11 +826,6 @@ class LibraryBrowserWidget(QWidget):
             return False
         self.show_grid()
         return True
-
-    def resizeEvent(self, event) -> None:  # type: ignore[override]
-        """Load covers exposed by a resize."""
-        super().resizeEvent(event)
-        self._load_visible_covers()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         """Wait for an in-flight fetch so the thread does not outlive the widget."""

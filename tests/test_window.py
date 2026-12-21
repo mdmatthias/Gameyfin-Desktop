@@ -549,10 +549,16 @@ class TestNativeLibraryUI:
             "GF_ICON_PATH": "",
             "GF_THEME": "auto",
         }
+        settings.values = values
         settings.get.side_effect = lambda key, default=None: values.get(key, default)
+        settings.set.side_effect = lambda key, value: values.__setitem__(key, value)
         settings.get_config_dir.return_value = str(tmp_path)
         settings.get_downloads_json_path.return_value = str(tmp_path / "downloads.json")
         return settings
+
+    @pytest.fixture(autouse=True)
+    def _no_env_token(self, monkeypatch):
+        monkeypatch.delenv("GF_API_TOKEN", raising=False)
 
     def _make_native_window(self, qtbot, mock_umu_database, settings):
         """Build a window with the native UI on, without touching the network."""
@@ -626,18 +632,139 @@ class TestNativeLibraryUI:
         assert window.main_stack.currentWidget() is window.browser
         assert not window._native_probe_timer.isActive()
 
-    def test_api_client_uses_live_web_view_cookies(self, qtbot, mock_umu_database, native_settings):
+    def test_api_client_uses_the_stored_token(self, qtbot, mock_umu_database, native_settings):
         window = self._make_native_window(qtbot, mock_umu_database, native_settings)
-        window._cookies["JSESSIONID"] = "session-value"
+        assert not window.api_client.has_token()
 
-        assert window.api_client.cookie_provider()["JSESSIONID"] == "session-value"
+        window.api_token_store.save("gf_pat_stored")
+
+        assert window.api_client.auth_headers() == {"X-API-Key": "gf_pat_stored"}
 
     def test_rpc_transport_targets_the_main_page(self, qtbot, mock_umu_database, native_settings):
-        """Calls must run in the logged-in page, not against a mirrored cookie jar."""
+        """The token is created inside the logged-in page."""
         window = self._make_native_window(qtbot, mock_umu_database, native_settings)
 
-        assert window.api_client.rpc_transport is window.webview_rpc
         assert window.webview_rpc.page_provider() is window.browser.page()
+
+    def test_logged_in_page_creates_and_stores_a_token(self, qtbot, mock_umu_database, native_settings):
+        from PyQt6.QtCore import QUrl
+        window = self._make_native_window(qtbot, mock_umu_database, native_settings)
+
+        with patch.object(type(window.browser), "url", return_value=QUrl("http://localhost:8080/")), \
+             patch("gameyfin_frontend.gameyfin_window.provision_token", return_value="gf_pat_new") as mock_provision, \
+             patch.object(window.library_browser, "refresh") as mock_refresh:
+            window._probe_native_ui()
+
+        mock_provision.assert_called_once_with(window.webview_rpc)
+        assert native_settings.values["GF_API_TOKEN"] == "gf_pat_new"
+        assert native_settings.values["GF_API_TOKEN_SERVER"] == "http://localhost:8080"
+        mock_refresh.assert_called_once()
+        # Nothing has loaded yet, so the web view must still be the visible widget
+        assert window.main_stack.currentWidget() is window.browser
+
+    def test_not_logged_in_keeps_the_web_view_and_polls(self, qtbot, mock_umu_database, native_settings):
+        from PyQt6.QtCore import QUrl
+        from gameyfin_frontend.services.gameyfin_api import GameyfinAuthError
+        window = self._make_native_window(qtbot, mock_umu_database, native_settings)
+        window.main_stack.setCurrentWidget(window.library_browser)
+
+        with patch.object(type(window.browser), "url", return_value=QUrl("http://localhost:8080/")), \
+             patch("gameyfin_frontend.gameyfin_window.provision_token",
+                   side_effect=GameyfinAuthError("login")), \
+             patch.object(window.library_browser, "refresh") as mock_refresh:
+            window._try_provision_api_token()
+
+        mock_refresh.assert_not_called()
+        assert window.main_stack.currentWidget() is window.browser
+        assert window._native_probe_timer.isActive()
+        assert not window.api_client.has_token()
+
+    def test_token_creation_is_not_reentered(self, qtbot, mock_umu_database, native_settings):
+        """Timers firing in the call's nested event loop must not create a second token."""
+        from PyQt6.QtCore import QUrl
+        window = self._make_native_window(qtbot, mock_umu_database, native_settings)
+        calls = []
+
+        def provision(_rpc):
+            calls.append(1)
+            window._probe_native_ui()  # e.g. the probe timer firing mid-call
+            return "gf_pat_once"
+
+        with patch.object(type(window.browser), "url", return_value=QUrl("http://localhost:8080/")), \
+             patch("gameyfin_frontend.gameyfin_window.provision_token", side_effect=provision), \
+             patch.object(window.library_browser, "refresh"):
+            window._probe_native_ui()
+
+        assert calls == [1]
+
+    def test_stored_token_loads_without_the_page(self, qtbot, mock_umu_database, native_settings):
+        """With a token the library is fetched even on the login page."""
+        from PyQt6.QtCore import QUrl
+        window = self._make_native_window(qtbot, mock_umu_database, native_settings)
+        window.api_token_store.save("gf_pat_stored")
+
+        with patch.object(type(window.browser), "url", return_value=QUrl("http://localhost:8080/login")), \
+             patch("gameyfin_frontend.gameyfin_window.provision_token") as mock_provision, \
+             patch.object(window.library_browser, "refresh") as mock_refresh:
+            window._probe_native_ui()
+
+        mock_refresh.assert_called_once()
+        mock_provision.assert_not_called()
+
+    def test_rejected_token_is_replaced(self, qtbot, mock_umu_database, native_settings):
+        from PyQt6.QtCore import QUrl
+        window = self._make_native_window(qtbot, mock_umu_database, native_settings)
+        window.api_token_store.save("gf_pat_revoked")
+
+        with patch.object(type(window.browser), "url", return_value=QUrl("http://localhost:8080/")), \
+             patch("gameyfin_frontend.gameyfin_window.provision_token", return_value="gf_pat_fresh"), \
+             patch.object(window.library_browser, "refresh") as mock_refresh:
+            window.library_browser.login_required.emit()
+
+        assert window.api_token_store.get() == "gf_pat_fresh"
+        mock_refresh.assert_called_once()
+
+    def test_a_just_created_token_that_is_rejected_does_not_loop(self, qtbot, mock_umu_database, native_settings):
+        from PyQt6.QtCore import QUrl
+        window = self._make_native_window(qtbot, mock_umu_database, native_settings)
+
+        with patch.object(type(window.browser), "url", return_value=QUrl("http://localhost:8080/")), \
+             patch("gameyfin_frontend.gameyfin_window.provision_token", return_value="gf_pat_new") as mock_provision, \
+             patch.object(window.library_browser, "refresh"):
+            window._probe_native_ui()
+            window.library_browser.login_required.emit()
+
+        assert mock_provision.call_count == 1
+        assert window.main_stack.currentWidget() is window.browser
+        assert not window._native_probe_timer.isActive()
+
+    def test_logout_forgets_the_token(self, qtbot, mock_umu_database, native_settings):
+        from PyQt6.QtCore import QUrl
+        window = self._make_native_window(qtbot, mock_umu_database, native_settings)
+        window.api_token_store.save("gf_pat_stored")
+        window.main_stack.setCurrentWidget(window.library_browser)
+
+        with patch("gameyfin_frontend.gameyfin_window.provision_token") as mock_provision:
+            window.handle_logout(QUrl("http://localhost:8080/logout"))
+
+        assert not window.api_client.has_token()
+        mock_provision.assert_not_called()
+        assert window.main_stack.currentWidget() is window.browser
+
+    def test_changing_the_server_brings_back_the_login_view(self, qtbot, mock_umu_database, native_settings):
+        from gameyfin_frontend.services.gameyfin_api import GameyfinAuthError
+        window = self._make_native_window(qtbot, mock_umu_database, native_settings)
+        window.api_token_store.save("gf_pat_stored")
+        window.library_browser.library_loaded.emit()
+        assert window.main_stack.currentWidget() is window.library_browser
+
+        native_settings.values["GF_URL"] = "http://other:8080"
+        with patch.object(window.library_browser, "refresh"), \
+             patch("gameyfin_frontend.gameyfin_window.provision_token",
+                   side_effect=GameyfinAuthError("login")):
+            window._apply_native_ui_setting()
+
+        assert window.main_stack.currentWidget() is window.browser
 
     def test_login_page_is_not_probed_but_keeps_polling(self, qtbot, mock_umu_database, native_settings):
         from PyQt6.QtCore import QUrl
@@ -662,18 +789,6 @@ class TestNativeLibraryUI:
 
         mock_refresh.assert_not_called()
         assert window._native_probe_timer.isActive()
-
-    def test_probe_fetches_but_stays_on_web_view_until_it_succeeds(self, qtbot, mock_umu_database, native_settings):
-        from PyQt6.QtCore import QUrl
-        window = self._make_native_window(qtbot, mock_umu_database, native_settings)
-
-        with patch.object(type(window.browser), "url", return_value=QUrl("http://localhost:8080/")), \
-             patch.object(window.library_browser, "refresh") as mock_refresh:
-            window._probe_native_ui()
-
-        mock_refresh.assert_called_once()
-        # Nothing has loaded yet, so the web view must still be the visible widget
-        assert window.main_stack.currentWidget() is window.browser
 
     def test_successful_load_switches_to_the_native_library(self, qtbot, mock_umu_database, native_settings):
         window = self._make_native_window(qtbot, mock_umu_database, native_settings)
@@ -713,24 +828,6 @@ class TestNativeLibraryUI:
         window._on_cookie_added(cookie)
 
         assert not window._native_cookie_timer.isActive()
-
-    def test_probe_retries_until_the_api_accepts_the_session(self, qtbot, mock_umu_database, native_settings):
-        """A 401 probe leaves the web view up; the next probe can still succeed."""
-        from PyQt6.QtCore import QUrl
-        window = self._make_native_window(qtbot, mock_umu_database, native_settings)
-
-        with patch.object(type(window.browser), "url", return_value=QUrl("http://localhost:8080/")):
-            with patch.object(window.library_browser, "refresh"):
-                window._probe_native_ui()
-                window.library_browser.login_required.emit()
-            assert window.main_stack.currentWidget() is window.browser
-
-            with patch.object(window.library_browser, "refresh") as mock_refresh:
-                window._probe_native_ui()
-                mock_refresh.assert_called_once()
-                window.library_browser.library_loaded.emit()
-
-        assert window.main_stack.currentWidget() is window.library_browser
 
     def test_show_login_view_returns_to_the_web_view(self, qtbot, mock_umu_database, native_settings):
         window = self._make_native_window(qtbot, mock_umu_database, native_settings)
@@ -937,22 +1034,40 @@ class TestNativeLibraryUI:
         from gameyfin_frontend.services.gameyfin_api import Game
         window = self._make_native_window(qtbot, mock_umu_database, native_settings)
         game = Game(id=7, title="Some Game: Deluxe", library_id=1, file_size=4096)
+        window.api_token_store.save("gf_pat_stored")
 
         with patch.object(window, "_start_download") as mock_start:
             window._on_native_download_requested(game, "fs")
 
         kwargs = mock_start.call_args.kwargs
-        assert kwargs["url"] == "http://localhost:8080/download/7?provider=fs"
+        assert kwargs["url"] == "http://localhost:8080/v1/games/7/download?provider=fs"
+        assert kwargs["headers"] == {"X-API-Key": "gf_pat_stored"}
         assert kwargs["total_bytes"] == 4096
         assert kwargs["filename"] == "Some Game: Deluxe.zip"
         # The extraction folder name is sanitized, the display name is not
         assert ":" not in os.path.basename(kwargs["target_dir"])
+
+    def test_native_download_without_a_token_cancels_the_animation(
+            self, qtbot, mock_umu_database, native_settings):
+        from gameyfin_frontend.services.gameyfin_api import Game
+        window = self._make_native_window(qtbot, mock_umu_database, native_settings)
+        detail = window.library_browser.detail
+
+        with patch.object(detail, "cancel_download_animation") as cancel, \
+             patch.object(window, "_try_provision_api_token") as provision, \
+             patch.object(window, "_start_download") as mock_start:
+            window._on_native_download_requested(Game(id=7, title="Boxed", library_id=1), "fs")
+
+        mock_start.assert_not_called()
+        cancel.assert_called_once()
+        provision.assert_called_once()
 
     def test_native_download_waits_for_the_box_animation(self, qtbot, mock_umu_database, native_settings):
         from gameyfin_frontend.services.gameyfin_api import Game
         window = self._make_native_window(qtbot, mock_umu_database, native_settings)
         game = Game(id=7, title="Boxed", library_id=1)
         detail = window.library_browser.detail
+        window.api_token_store.save("gf_pat_stored")
 
         with patch.object(detail, "is_playing_download_animation", return_value=True), \
              patch.object(window, "_start_download") as mock_start:
@@ -965,6 +1080,7 @@ class TestNativeLibraryUI:
     def test_native_download_without_animation_switches_at_once(self, qtbot, mock_umu_database, native_settings):
         from gameyfin_frontend.services.gameyfin_api import Game
         window = self._make_native_window(qtbot, mock_umu_database, native_settings)
+        window.api_token_store.save("gf_pat_stored")
 
         with patch.object(window, "_start_download") as mock_start:
             window._on_native_download_requested(Game(id=7, title="Flat", library_id=1), "fs")
@@ -986,6 +1102,21 @@ class TestNativeLibraryUI:
 
         assert record["game_id"] == 7
         assert "game_id" not in other
+
+    def test_api_download_sends_the_key_and_no_cookies(self, qtbot, mock_umu_database, native_settings):
+        window = self._make_native_window(qtbot, mock_umu_database, native_settings)
+        window._cookies["JSESSIONID"] = "session"
+
+        with patch.object(window.download_manager, "add_download"), \
+             patch("gameyfin_frontend.gameyfin_window.StreamDownloadWorker") as mock_worker:
+            _, record = window._start_download(
+                "http://localhost:8080/v1/games/9/download?provider=fs", "/tmp/x", "X.zip",
+                headers={"X-API-Key": "k"})
+
+        args, kwargs = mock_worker.call_args
+        assert args[2] == {}
+        assert kwargs["headers"] == {"X-API-Key": "k"}
+        assert record["game_id"] == 9
 
     def test_download_target_defaults_to_a_per_game_subfolder(self, qtbot, mock_umu_database, native_settings):
         window = self._make_native_window(qtbot, mock_umu_database, native_settings)

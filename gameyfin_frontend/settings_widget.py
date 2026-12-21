@@ -9,6 +9,7 @@ from gameyfin_frontend.theming import list_all_themes
 from .settings import SettingsManager
 from .config import DEFAULT_PROTON, SHELF_SCALE_DEFAULT, SHELF_SCALE_MAX, SHELF_SCALE_MIN
 from .proton_combo import ProtonComboBox
+from .services.api_token import TOKEN_KEY, ApiTokenStore
 from .utils import muted_text_color
 
 
@@ -148,12 +149,28 @@ class SettingsWidget(QWidget):
         self.native_ui_check = QCheckBox()
         self.native_ui_check.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.native_ui_check.setToolTip(
-            "Show libraries and games as a native Qt grid served by the Gameyfin API "
+            "Show libraries and games as a native Qt grid served by the Gameyfin public API "
             "instead of the embedded web page. The web view is still used for login. "
+            "Needs Gameyfin with the public API. "
             "Takes effect immediately \u2014 no restart needed."
         )
         self.native_ui_check.setChecked(bool(self.settings.get("GF_NATIVE_UI")) if self.settings else False)
         form.addRow("Native Library UI:", self.native_ui_check)
+
+        self.api_token_edit = QLineEdit()
+        self.api_token_edit.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.api_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.api_token_edit.setPlaceholderText("Created automatically after login")
+        self.api_token_edit.setToolTip(
+            "Personal access token the native library uses for the Gameyfin API. "
+            "It is created for you once you log in; you can also paste one made under "
+            "Settings \u2192 Tokens in the Gameyfin web UI. Clear it to create a new one."
+        )
+        # The token can be created while this tab exists; only a value the user
+        # actually typed may overwrite it on save (see _sync_api_token_field)
+        self._loaded_token = str(self.settings.get(TOKEN_KEY) or "").strip() if self.settings else ""
+        self.api_token_edit.setText(self._loaded_token)
+        form.addRow("API Token:", self.api_token_edit)
 
         self.page_size_spin = QSpinBox()
         self.page_size_spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -161,8 +178,8 @@ class SettingsWidget(QWidget):
         self.page_size_spin.setRange(10, 2**31 - 1)
         self.page_size_spin.setSingleStep(10)
         self.page_size_spin.setToolTip(
-            "Games shown per page in the native library grid. The server returns "
-            "every game at once, so this only changes how many tiles are rendered "
+            "Games shown per page in the native library grid. The whole library is "
+            "loaded at once, so this only changes how many tiles are rendered "
             "at a time."
         )
         self.page_size_spin.setValue(self._int_setting("GF_LIBRARY_PAGE_SIZE", 100))
@@ -356,6 +373,14 @@ class SettingsWidget(QWidget):
             self.settings.set("GF_UMU_DB_STORES", stores)
             self.settings.set("GF_START_MINIMIZED", 1 if self.minimized_check.isChecked() else 0)
             self.settings.set("GF_NATIVE_UI", 1 if self.native_ui_check.isChecked() else 0)
+            token = self.api_token_edit.text().strip()
+            if token != self._loaded_token:
+                store = ApiTokenStore(self.settings)
+                if token:
+                    store.save(token, self.url_edit.text())
+                else:
+                    store.clear()
+                self._loaded_token = token
             self.settings.set("GF_LIBRARY_PAGE_SIZE", self.page_size_spin.value())
             self.settings.set("GF_LIBRARY_SHELF_VIEW", 1 if self.shelf_view_check.isChecked() else 0)
             self.settings.set("GF_LIBRARY_SHELF_SCALE", self.shelf_scale_spin.value())
@@ -392,6 +417,18 @@ class SettingsWidget(QWidget):
     def _update_deadzone_label(self, value: int) -> None:
         """Show the stick deadzone as a percentage."""
         self.gamepad_deadzone_label.setText(f"{value}%")
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        """Pick up a token created in the background since the tab was built."""
+        super().showEvent(event)
+        self._sync_api_token_field()
+
+    def _sync_api_token_field(self) -> None:
+        """Show the stored token unless the user has edited the field."""
+        if not self.settings or self.api_token_edit.text().strip() != self._loaded_token:
+            return
+        self._loaded_token = str(self.settings.get(TOKEN_KEY) or "").strip()
+        self.api_token_edit.setText(self._loaded_token)
 
     def refresh_theme_colors(self) -> None:
         """Re-apply palette-derived colours after the theme changed."""

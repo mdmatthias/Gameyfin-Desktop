@@ -17,6 +17,7 @@ __all__ = [
     "MigrationService",
     "SteamIntegrationService",
     "GameyfinApiClient",
+    "ApiTokenStore",
     "ImageCache",
     "WebViewRpc",
     "InstalledGamesService",
@@ -51,6 +52,9 @@ def __getattr__(name):
     if name == "GameyfinApiClient":
         from .gameyfin_api import GameyfinApiClient
         return GameyfinApiClient
+    if name == "ApiTokenStore":
+        from .api_token import ApiTokenStore
+        return ApiTokenStore
     if name == "ImageCache":
         from .image_cache import ImageCache
         return ImageCache

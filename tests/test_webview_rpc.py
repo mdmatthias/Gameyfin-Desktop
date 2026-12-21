@@ -1,4 +1,4 @@
-"""Tests for the in-page RPC transport and the client's use of it."""
+"""Tests for the in-page RPC transport (used to create the API token)."""
 
 import json
 import threading
@@ -6,9 +6,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from gameyfin_frontend.services.gameyfin_api import (GameyfinApiClient,
-                                                     GameyfinApiError,
-                                                     GameyfinAuthError)
 from gameyfin_frontend.services.webview_rpc import WebViewRpc, WebViewRpcError
 
 
@@ -134,55 +131,3 @@ class TestWebViewRpc:
 
         assert seen == [False]
         assert rpc.available() is True
-
-
-class TestClientWithTransport:
-    def test_transport_is_used_instead_of_http(self, qtbot, settings):
-        session = MagicMock()
-        page = FakePage({"status": 200,
-                         "body": json.dumps({"libraries": [{"id": 1, "name": "PC"}]})})
-        client = GameyfinApiClient(settings, session=session,
-                                   rpc_transport=WebViewRpc(lambda: page))
-
-        libraries = client.get_libraries()
-
-        assert [lib.name for lib in libraries] == ["PC"]
-        session.post.assert_not_called()
-
-    def test_transport_401_is_an_auth_error(self, qtbot, settings):
-        page = FakePage({"status": 401, "body": ""})
-        client = GameyfinApiClient(settings, session=MagicMock(),
-                                   rpc_transport=WebViewRpc(lambda: page))
-
-        with pytest.raises(GameyfinAuthError):
-            client.get_libraries()
-
-    def test_transport_server_error_is_an_api_error(self, qtbot, settings):
-        page = FakePage({"status": 500, "body": "boom"})
-        client = GameyfinApiClient(settings, session=MagicMock(),
-                                   rpc_transport=WebViewRpc(lambda: page))
-
-        with pytest.raises(GameyfinApiError):
-            client.get_libraries()
-
-    def test_falls_back_to_http_without_a_page(self, qtbot, settings):
-        session = MagicMock()
-        session.get.return_value = MagicMock(text="<html></html>")
-        response = MagicMock(status_code=200, content=b"[]", text="[]")
-        session.post.return_value = response
-        client = GameyfinApiClient(settings, session=session,
-                                   rpc_transport=WebViewRpc(lambda: None))
-
-        assert client.get_libraries() == []
-        session.post.assert_called_once()
-
-    def test_falls_back_to_http_when_the_page_errors(self, qtbot, settings):
-        session = MagicMock()
-        session.get.return_value = MagicMock(text="<html></html>")
-        session.post.return_value = MagicMock(status_code=200, content=b"[]", text="[]")
-        page = FakePage(raises=RuntimeError("page gone"))
-        client = GameyfinApiClient(settings, session=session,
-                                   rpc_transport=WebViewRpc(lambda: page))
-
-        assert client.get_libraries() == []
-        session.post.assert_called_once()

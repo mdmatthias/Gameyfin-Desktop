@@ -278,3 +278,67 @@ class TestFlatpakInstallWorker:
         with patch("gameyfin_frontend.workers.install_flatpak", return_value=(False, "boom")):
             worker.run()
         assert results == [(False, "boom")]
+
+
+class TestStreamDownloadHeaders:
+    """The API key must stay on the Gameyfin host."""
+
+    @staticmethod
+    def _response(status=200, headers=None, payload=None):
+        response = MagicMock()
+        response.status_code = status
+        response.headers = headers or {}
+        response.is_redirect = status in (301, 302, 303, 307, 308) and "location" in response.headers
+        response.json.return_value = payload
+        return response
+
+    def test_headers_are_sent_to_the_origin(self):
+        from gameyfin_frontend.workers import StreamDownloadWorker
+        worker = StreamDownloadWorker("http://gf/v1/games/1/download", "/tmp/x",
+                                      headers={"X-API-Key": "k"})
+        ok = self._response(headers={"content-type": "application/octet-stream"})
+
+        with patch.object(worker._session, "get", return_value=ok) as mock_get:
+            assert worker._open_stream() is ok
+
+        assert mock_get.call_args.kwargs["headers"] == {"X-API-Key": "k"}
+        assert mock_get.call_args.kwargs["allow_redirects"] is False
+
+    def test_redirect_to_another_host_drops_the_headers(self):
+        from gameyfin_frontend.workers import StreamDownloadWorker
+        worker = StreamDownloadWorker("http://gf/v1/games/1/download", "/tmp/x",
+                                      headers={"X-API-Key": "k"}, cookies={"c": "v"})
+        redirect = self._response(302, {"location": "https://cdn.example.com/file.zip"})
+        ok = self._response(headers={"content-type": "application/zip"})
+
+        with patch.object(worker._session, "get", side_effect=[redirect, ok]) as mock_get:
+            worker._open_stream()
+
+        second = mock_get.call_args_list[1]
+        assert second.args[0] == "https://cdn.example.com/file.zip"
+        assert second.kwargs["headers"] is None
+        assert second.kwargs["cookies"] is None
+
+    def test_link_descriptor_is_followed_without_headers(self):
+        from gameyfin_frontend.workers import StreamDownloadWorker
+        worker = StreamDownloadWorker("http://gf/v1/games/1/download", "/tmp/x",
+                                      headers={"X-API-Key": "k"})
+        link = self._response(headers={"content-type": "application/json"},
+                              payload={"kind": "link", "url": "http://gf/files/game.zip"})
+        ok = self._response(headers={"content-type": "application/zip"})
+
+        with patch.object(worker._session, "get", side_effect=[link, ok]) as mock_get:
+            assert worker._open_stream() is ok
+
+        second = mock_get.call_args_list[1]
+        assert second.args[0] == "http://gf/files/game.zip"
+        assert not second.kwargs["headers"]
+
+    def test_link_descriptor_without_url_is_an_error(self):
+        from gameyfin_frontend.workers import StreamDownloadWorker
+        worker = StreamDownloadWorker("http://gf/v1/games/1/download", "/tmp/x")
+        empty = self._response(headers={"content-type": "application/json"}, payload={})
+
+        with patch.object(worker._session, "get", return_value=empty), \
+             pytest.raises(ValueError):
+            worker._open_stream()

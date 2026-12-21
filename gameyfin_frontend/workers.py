@@ -3,6 +3,7 @@ import os
 import tarfile
 import time
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from stream_unzip import TruncatedDataError, stream_unzip
@@ -25,7 +26,11 @@ class StreamDownloadWorker(QObject):
     error = pyqtSignal(str)
     _path_updated = pyqtSignal(str)
 
-    def __init__(self, url: str, target_dir: str, cookies: dict[str, Any] | None = None, estimated_total: int = 0, bandwidth_limit: int = 0) -> None:
+    # Redirect hops followed by hand when credentials headers are sent
+    MAX_REDIRECTS = 10
+
+    def __init__(self, url: str, target_dir: str, cookies: dict[str, Any] | None = None, estimated_total: int = 0, bandwidth_limit: int = 0,
+                 headers: dict[str, str] | None = None) -> None:
         """Initialize a background worker that streams a URL to a directory while unzipping.
 
         Emits progress, bytes_received, current_file, finished, and error signals.
@@ -36,11 +41,15 @@ class StreamDownloadWorker(QObject):
             cookies: Optional dict of cookies to include in the request.
             estimated_total: Fallback total byte count if Content-Length is missing.
             bandwidth_limit: Max download speed in bytes/sec. 0 means unlimited.
+            headers: Optional request headers (e.g. the Gameyfin ``X-API-Key``).
+                They are only sent to the host of *url*: never along a redirect
+                to another host, nor to the target of a JSON link descriptor.
         """
         super().__init__()
         self.url = url
         self.target_dir = target_dir
         self.cookies = cookies or {}
+        self.headers = headers or {}
         self.estimated_total = estimated_total
         self.bandwidth_limit = bandwidth_limit
         self._is_running = True
@@ -55,10 +64,7 @@ class StreamDownloadWorker(QObject):
             real_target = os.path.realpath(self.target_dir)
             os.makedirs(self.target_dir, exist_ok=True)
 
-            self._response = self._session.get(
-                self.url, stream=True, cookies=self.cookies, timeout=DOWNLOAD_TIMEOUT
-            )
-            self._response.raise_for_status()
+            self._response = self._open_stream()
 
             content_length = int(self._response.headers.get('content-length', 0))
             received = 0
@@ -151,6 +157,51 @@ class StreamDownloadWorker(QObject):
                 self.error.emit("Download cancelled by user.")
             else:
                 self.error.emit(str(e))
+
+    def _open_stream(self) -> requests.Response:
+        """Open the download, returning a streaming response for the archive.
+
+        The Gameyfin public API answers either with the file itself or with a
+        JSON ``{"kind": "link", "url": ...}`` descriptor for providers that
+        hand out external links; such a link is followed without credentials.
+        """
+        response = self._get(self.url, self.headers, self.cookies)
+        content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            return response
+
+        try:
+            descriptor = response.json()
+        finally:
+            response.close()
+        link = descriptor.get("url") if isinstance(descriptor, dict) else None
+        if not link:
+            raise ValueError("The server returned no download for this game.")
+        logger.info("Following download link from the server")
+        return self._get(urljoin(self.url, link), {}, {})
+
+    def _get(self, url: str, headers: dict[str, str], cookies: dict[str, Any]) -> requests.Response:
+        """GET *url* as a stream, keeping *headers*/*cookies* on their own host.
+
+        requests forwards custom headers along redirects to any host, which
+        would leak an API key, so redirects are followed by hand.
+        """
+        origin = urlsplit(url).netloc
+        for _ in range(self.MAX_REDIRECTS + 1):
+            same_host = urlsplit(url).netloc == origin
+            response = self._session.get(
+                url, stream=True, timeout=DOWNLOAD_TIMEOUT, allow_redirects=False,
+                headers=headers if same_host else None,
+                cookies=cookies if same_host else None,
+            )
+            location = response.headers.get("location")
+            if response.is_redirect and location:
+                response.close()
+                url = urljoin(url, location)
+                continue
+            response.raise_for_status()
+            return response
+        raise requests.exceptions.TooManyRedirects(f"Exceeded {self.MAX_REDIRECTS} redirects")
 
     def stop(self) -> None:
         """Stops the download worker and closes all network connections."""

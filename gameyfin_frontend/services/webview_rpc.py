@@ -1,5 +1,8 @@
 """Run Hilla RPC calls inside the logged-in web view.
 
+The native UI talks to the public REST API with a token; this transport is only
+used to create that token (``CredentialEndpoint``) from the web session.
+
 Mirroring the web view's cookie jar into a ``requests`` session is fragile: the
 session cookie may be scoped in ways a flat name→value dict cannot express, and
 Hilla's CSRF token has three possible sources (Spring cookie, ``_csrf`` meta tag,

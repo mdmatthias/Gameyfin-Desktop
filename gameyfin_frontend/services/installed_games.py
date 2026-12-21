@@ -26,15 +26,18 @@ logger = logging.getLogger(__name__)
 
 LINK_FILENAME = "gameyfin.json"
 
-_DOWNLOAD_ID_RE = re.compile(r"/download/(\d+)(?:[/?#]|$)")
+# Web UI downloads use /download/<id>, the public API /v1/games/<id>/download
+_DOWNLOAD_ID_RE = re.compile(r"(?:/download/(\d+)|/v1/games/(\d+)/download)(?:[/?#]|$)")
 
 
 def game_id_from_url(url: str | None) -> int | None:
-    """Return the game id in a Gameyfin download URL (``/download/<id>?...``)."""
+    """Return the game id in a Gameyfin download URL (web UI or public API)."""
     if not url:
         return None
     match = _DOWNLOAD_ID_RE.search(url)
-    return int(match.group(1)) if match else None
+    if not match:
+        return None
+    return int(match.group(1) or match.group(2))
 
 
 @dataclass

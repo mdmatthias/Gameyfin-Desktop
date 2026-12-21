@@ -64,6 +64,11 @@ class SettingsManager:
             "GF_LIBRARY_SHELF_VIEW": 1,
             # Size of the shelf view in percent (bigger boxes for e.g. 4K screens)
             "GF_LIBRARY_SHELF_SCALE": 100,
+            # Personal access token for the Gameyfin public API (native UI).
+            # Created automatically after logging in, or pasted by the user.
+            "GF_API_TOKEN": "",
+            # Server GF_API_TOKEN was issued for; empty means any server
+            "GF_API_TOKEN_SERVER": "",
             "GF_GAMEPAD_ENABLED": 1,
             "GF_GAMEPAD_HINTS": 1,
             # Stick deadzone in percent of full deflection
@@ -95,6 +100,9 @@ class SettingsManager:
         try:
             with open(self.settings_file, "w") as f:
                 json.dump(self.settings, f, indent=4)
+            if os.name == "posix":
+                # Holds the Gameyfin API token, so keep it private to the user
+                os.chmod(self.settings_file, 0o600)
         except OSError as e:
             logger.error("Error saving settings: %s", e)
 

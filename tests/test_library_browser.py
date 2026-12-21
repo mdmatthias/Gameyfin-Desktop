@@ -19,6 +19,7 @@ from gameyfin_frontend.widgets.shelf import ShelfDelegate, shelf_item_size, spin
 from gameyfin_frontend.widgets.game_detail import GameDetailWidget
 from gameyfin_frontend.widgets.library_browser import (ALL_LIBRARIES,
                                                        GAME_ID_ROLE,
+                                                       IMAGE_ID_ROLE,
                                                        LibraryBrowserWidget)
 
 @pytest.fixture()
@@ -258,40 +259,39 @@ class TestLibraryBrowser:
         assert browser.game_by_id(2).title == "Beta"
         assert browser.game_by_id(999) is None
 
-    def test_refresh_during_a_fetch_is_queued_not_dropped(self, qtbot, browser, mock_api):
+    def test_refresh_during_a_fetch_is_queued_not_dropped(self, qtbot, browser, mock_api, sample_libraries):
         """The probe issued right after login must not be swallowed."""
-        browser.refresh()
-        browser._refresh_pending = False
-        browser._worker = MagicMock()
-        browser._worker.isRunning.return_value = True
+        import threading
 
-        browser.refresh()
-
-        assert browser._refresh_pending
-        # Releasing the worker runs the queued refresh
-        browser._worker = None
-        browser._release_worker()
-        qtbot.waitUntil(lambda: browser.grid.count() == 2, timeout=5000)
-        assert not browser._refresh_pending
-
-    def test_refresh_during_an_in_page_fetch_is_queued(self, qtbot, browser, mock_api, sample_libraries):
-        """A refresh fired from the fetch's nested event loop must not run inside it."""
-        depth = {"now": 0, "max": 0}
+        release = threading.Event()
 
         def get_libraries():
-            depth["now"] += 1
-            depth["max"] = max(depth["max"], depth["now"])
             if mock_api.get_libraries.call_count == 1:
-                browser.refresh()  # e.g. the probe timer firing mid-call
-            depth["now"] -= 1
+                release.wait(5)
             return sample_libraries
 
         mock_api.get_libraries.side_effect = get_libraries
         browser.refresh()
+        assert browser.is_loading()
 
-        qtbot.waitUntil(lambda: mock_api.get_libraries.call_count == 2, timeout=5000)
-        assert depth["max"] == 1
+        browser.refresh()
+        assert browser._refresh_pending
+
+        # Finishing the first fetch runs the queued one, one after the other
+        release.set()
+        qtbot.waitUntil(lambda: mock_api.get_libraries.call_count == 2
+                        and browser._worker is None, timeout=5000)
         assert not browser._refresh_pending
+        assert browser.grid.count() == 2
+
+    def test_display_names_are_passed_to_get_games(self, qtbot, browser, mock_api):
+        names = {"genres": {"SHOOTER": "Shooter"}}
+        mock_api.get_display_names.return_value = names
+
+        browser.refresh()
+        qtbot.waitUntil(lambda: browser.grid.count() == 2, timeout=5000)
+
+        mock_api.get_games.assert_called_with(names)
 
     def test_grid_items_carry_the_game_id(self, qtbot, browser):
         browser.refresh()
@@ -508,6 +508,76 @@ class TestShelfView:
         browser.show()
 
         assert not browser.grid.grab().isNull()
+
+
+class TestCoverLoading:
+    """Covers must load for every tile on screen without needing a scroll."""
+
+    @pytest.fixture(autouse=True, params=[True, False], ids=["shelf", "grid"])
+    def view(self, request, fresh_settings):
+        fresh_settings.set("GF_LIBRARY_SHELF_VIEW", 1 if request.param else 0)
+        return request.param
+
+    @pytest.fixture()
+    def covered_games(self):
+        # One full page: more than a small window shows in either view
+        return [Game(id=i, title=f"Game {i:03d}", library_id=1,
+                     cover=GameImage(id=1000 + i, type="cover",
+                                     url=f"/v1/games/{i}/images/{1000 + i}"))
+                for i in range(1, 101)]
+
+    def _browser(self, qtbot, games, mock_cache, fresh_settings):
+        client = MagicMock()
+        client.get_libraries.return_value = [Library(id=1, name="First")]
+        client.get_games.return_value = games
+        client.get_download_providers.return_value = []
+        widget = LibraryBrowserWidget(client, mock_cache, fresh_settings)
+        qtbot.addWidget(widget)
+        return widget
+
+    @staticmethod
+    def _on_screen_cover_ids(widget):
+        viewport = widget.grid.viewport().rect()
+        return {widget.grid.item(r).data(IMAGE_ID_ROLE) for r in range(widget.grid.count())
+                if viewport.intersects(widget.grid.visualItemRect(widget.grid.item(r)))}
+
+    @staticmethod
+    def _requested_ids(mock_cache):
+        return {c.args[0].id for c in mock_cache.request.call_args_list}
+
+    def test_library_filled_while_hidden_requests_covers_when_shown(
+            self, qtbot, covered_games, mock_cache, fresh_settings):
+        widget = self._browser(qtbot, covered_games, mock_cache, fresh_settings)
+        widget.resize(400, 300)  # the stale size it has behind the web view
+
+        with qtbot.waitSignal(widget.library_loaded, timeout=5000):
+            widget.refresh()
+        qtbot.wait(100)
+        assert mock_cache.request.call_count == 0  # hidden: geometry is meaningless
+
+        widget.resize(1400, 900)
+        widget.show()
+        qtbot.waitExposed(widget)
+
+        on_screen = self._on_screen_cover_ids(widget)
+        assert len(on_screen) > 4
+        qtbot.waitUntil(lambda: on_screen <= self._requested_ids(mock_cache), timeout=2000)
+
+    def test_growing_the_window_requests_newly_exposed_covers(
+            self, qtbot, covered_games, mock_cache, fresh_settings):
+        widget = self._browser(qtbot, covered_games, mock_cache, fresh_settings)
+        widget.resize(500, 400)
+        widget.show()
+        qtbot.waitExposed(widget)
+        with qtbot.waitSignal(widget.library_loaded, timeout=5000):
+            widget.refresh()
+        qtbot.waitUntil(lambda: mock_cache.request.call_count > 0, timeout=2000)
+        before = self._requested_ids(mock_cache)
+
+        widget.resize(1400, 1000)
+        on_screen = self._on_screen_cover_ids(widget)
+        qtbot.waitUntil(lambda: on_screen <= self._requested_ids(mock_cache), timeout=2000)
+        assert len(on_screen) > len(before)
 
 
 class TestInstalledGames:
@@ -746,15 +816,12 @@ class TestOfflineMode:
     def _titles(self, browser):
         return [browser.grid.item(i).text() for i in range(browser.grid.count())]
 
-    @pytest.mark.parametrize("in_page", [True, False], ids=["in-page", "worker-thread"])
     def test_unreachable_server_shows_only_installed_games(self, qtbot, browser, mock_api,
-                                                            mock_cache, fresh_settings, in_page):
+                                                            mock_cache, fresh_settings):
         TestInstalledGames._install(fresh_settings, "beta", 2)
         browser.refresh()
         qtbot.waitUntil(lambda: browser.grid.count() == 2, timeout=5000)
         self._unreachable(mock_api)
-        if not in_page:
-            mock_api.rpc_transport = None
 
         with qtbot.waitSignal(browser.offline_changed, timeout=5000) as blocker:
             browser.refresh()
@@ -880,9 +947,13 @@ class TestOfflineMode:
         browser.go_offline("unreachable")
         mock_api.get_libraries.side_effect = GameyfinAuthError("login")
 
-        # Offline refresh only asks for a check, so drive the fetch directly
+        # Offline refresh only asks for a check, so run the fetch's worker directly
+        from gameyfin_frontend.workers import ApiCallWorker
+        worker = ApiCallWorker(browser._fetch_bundle)
+        worker.auth_required.connect(browser._on_auth_required)
         with qtbot.waitSignal(browser.login_required, timeout=5000):
-            browser._refresh_in_page()
+            worker.start()
+        worker.wait()
 
         assert not browser.offline
 
@@ -986,8 +1057,8 @@ class TestLibraryBrowserPaging:
         widget = LibraryBrowserWidget(client, mock_cache, fresh_settings)
         qtbot.addWidget(widget)
 
-        widget.refresh()
-        qtbot.waitUntil(lambda: widget.status_label.text() != "", timeout=5000)
+        with qtbot.waitSignal(widget.library_loaded, timeout=5000):
+            widget.refresh()
 
         assert widget.grid.count() == 0
         assert widget.page_label.text() == "1/1"

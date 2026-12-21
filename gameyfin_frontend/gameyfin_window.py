@@ -25,9 +25,11 @@ from gameyfin_frontend.workers import ApiCallWorker, StreamDownloadWorker, Updat
 from gameyfin_frontend.services.gl32_service import missing_gl32_drivers
 from gameyfin_frontend.services.update_service import compare_versions, get_current_version
 from gameyfin_frontend.services.installed_games import game_id_from_url
-from gameyfin_frontend.services.gameyfin_api import GameyfinApiClient
+from gameyfin_frontend.services.api_token import ApiTokenStore, provision_token
+from gameyfin_frontend.services.gameyfin_api import (GameyfinApiClient, GameyfinApiError,
+                                                     GameyfinAuthError)
 from gameyfin_frontend.services.image_cache import ImageCache
-from gameyfin_frontend.services.webview_rpc import WebViewRpc
+from gameyfin_frontend.services.webview_rpc import WebViewRpc, WebViewRpcError
 from gameyfin_frontend.umu_database import UmuDatabase
 from gameyfin_frontend.utils import sanitize_name
 
@@ -50,6 +52,18 @@ def is_native_ui_request(message: str, page_host: str, main_host: str | None,
     """Return True for the "Native view" button's console message on the main Gameyfin page."""
     return (message == NATIVE_UI_MESSAGE and bool(restricted_host)
             and bool(main_host) and page_host == main_host)
+
+
+def _loggable_url(url: QUrl) -> str:
+    """Return host, path and query parameter names of *url* (no values).
+
+    Login redirects carry codes, state and tokens in their query, which must
+    not end up in a log; the parameter names alone show where a flow went
+    (e.g. ``/login?error`` after a failed SSO callback).
+    """
+    names = [part.split("=", 1)[0] for part in url.query().split("&") if part]
+    query = ("?" + "&".join(names)) if names else ""
+    return f"{url.scheme()}://{url.host()}{url.path()}{query}"
 
 
 class CustomWebEnginePage(QWebEnginePage):
@@ -88,6 +102,14 @@ class CustomWebEnginePage(QWebEnginePage):
         super().javaScriptConsoleMessage(level, message, line, source)
 
     def acceptNavigationRequest(self, url, nav_type, is_main_frame):
+        accepted = self._accept_navigation(url, nav_type, is_main_frame)
+        if is_main_frame and logger.isEnabledFor(logging.DEBUG):
+            logger.debug("Navigation %s (%s, %s tab): %s",
+                         "allowed" if accepted else "blocked", nav_type.name,
+                         "main" if self.restricted_host else "extra", _loggable_url(url))
+        return accepted
+
+    def _accept_navigation(self, url, nav_type, is_main_frame):
         if is_main_frame:
             # 1. Detect Logout
             if self.main_host and url.host() == self.main_host and '/logout' in url.path():
@@ -178,8 +200,8 @@ class GameyfinWindow(QMainWindow):
         self.custom_page = CustomWebEnginePage(self.profile, self.browser, restricted_host=base_url.host(), main_host=base_url.host())
         self.custom_page.new_tab_requested.connect(self.add_new_browser_tab)
         self.custom_page.logout_detected.connect(self.handle_logout)
-        # Deferred: switching runs API calls inside this page, which must not
-        # happen from within the page's own console-message callback
+        # Deferred: switching may create the API token inside this page, which
+        # must not happen from within the page's own console-message callback
         self.custom_page.native_ui_requested.connect(
             lambda: QTimer.singleShot(0, lambda: self.set_native_ui(True)))
         self.custom_page.create_window_callback = self.create_new_window_for_page
@@ -209,6 +231,14 @@ class GameyfinWindow(QMainWindow):
 
         # --- Native library UI (feature-flagged) ---
         self.api_client: GameyfinApiClient | None = None
+        self.api_token_store = ApiTokenStore(self.settings)
+        # True while a token is being created in the page (nested event loop)
+        self._provisioning_token = False
+        # Set after creating a token until a library load proves it works
+        self._token_unverified = False
+        self._last_token_error = ""
+        # (server, token) the native library was last loaded with
+        self._native_auth_key: tuple[str, str | None] | None = None
         self.image_cache: ImageCache | None = None
         self.library_browser: LibraryBrowserWidget | None = None
         # A native download started during the box view's disc animation:
@@ -237,25 +267,19 @@ class GameyfinWindow(QMainWindow):
     def _build_native_ui(self) -> None:
         """Construct the API client, artwork cache and library browser once.
 
-        The web view stays alive next to the browser in the main stack because
-        login (including SSO) still happens there; it is shown only while the
-        API reports us as unauthenticated.
+        The native UI talks to Gameyfin's public REST API with a personal access
+        token. The web view stays alive next to the browser in the main stack
+        because login (including SSO) still happens there: once the page is
+        logged in, the app creates a token from that session and stores it, so
+        later starts load the library straight away.
         """
         if self.library_browser is not None:
             return
 
-        # RPC calls run inside the logged-in page: the browser then attaches the
-        # exact cookies and CSRF token the working web app uses, which a mirrored
-        # cookie jar cannot always reproduce (scoped session cookies, or a token
-        # that only exists in the document).
+        # Only used to create the API token from the logged-in page
         self.webview_rpc = WebViewRpc(self._current_page, parent=self)
-        self.api_client = GameyfinApiClient(
-            self.settings,
-            cookie_provider=lambda: dict(self._cookies),
-            rpc_transport=self.webview_rpc,
-        )
+        self.api_client = GameyfinApiClient(self.settings, token_provider=self.api_token_store.get)
         self.image_cache = ImageCache(self.api_client, self.settings, self)
-        self.image_cache.failed.connect(self._on_image_fetch_failed)
         self.library_browser = LibraryBrowserWidget(
             self.api_client, self.image_cache, self.settings, self
         )
@@ -280,7 +304,7 @@ class GameyfinWindow(QMainWindow):
             self.library_browser.refresh_theme_colors()
 
         # Gameyfin completes login through client-side routing, so waiting for a
-        # page load is not enough: poll until the API answers as authenticated.
+        # page load is not enough: poll until a token can be created.
         self._native_probe_timer = QTimer(self)
         self._native_probe_timer.setInterval(NATIVE_UI_PROBE_INTERVAL_MS)
         self._native_probe_timer.timeout.connect(self._probe_native_ui)
@@ -297,6 +321,10 @@ class GameyfinWindow(QMainWindow):
         self._offline_retry_timer.setInterval(OFFLINE_RETRY_INTERVAL_MS)
         self._offline_retry_timer.timeout.connect(self._check_server_reachable)
         self._reachability_worker: ApiCallWorker | None = None
+
+        # With a stored token the library does not need the page at all
+        if self.api_client.has_token():
+            QTimer.singleShot(0, self._probe_native_ui)
 
     def _setup_tabs(self) -> None:
         """Initialize the tab widget and add all tabs."""
@@ -529,7 +557,12 @@ class GameyfinWindow(QMainWindow):
         # Ensure we are on the main tab, showing the web view so the user can log in again
         self.tab_widget.setCurrentIndex(0)
         if self.library_browser is not None:
-            self._on_native_login_required()
+            # Logging out of Gameyfin disconnects the desktop app as well; the
+            # next login creates a new token (and removes this one server-side)
+            self.api_token_store.clear()
+            self.show_login_view()
+            if self._native_ui_requested():
+                self._native_probe_timer.start()
 
         # Only navigate if the signal didn't come from the main page itself
         if self.sender() != self.browser.page():
@@ -598,6 +631,8 @@ class GameyfinWindow(QMainWindow):
 
     def _on_load_finished(self, success: bool) -> None:
         """Hide the loading overlay after initial load completes."""
+        logger.debug("Main page load %s: %s", "finished" if success else "failed",
+                     _loggable_url(self.browser.url()))
         if not self._initial_load_complete:
             self._initial_load_complete = True
             self._loading_overlay.hide_overlay()
@@ -620,46 +655,101 @@ class GameyfinWindow(QMainWindow):
                 and self.main_stack.currentWidget() is self.library_browser)
 
     def _probe_native_ui(self) -> None:
-        """Try to load the library; only switch to it once the API accepts us.
+        """Load the native library once the API can be used.
 
-        The web view stays in front until a fetch actually succeeds, so a probe
-        that runs before login simply fails and is retried — the previous
-        behaviour of switching first and falling back on 401 left the user on the
-        web view forever, because Gameyfin's login emits no page-load signal.
+        With a stored token the library is fetched directly; without one, a token
+        is created from the web view as soon as it is logged in. The web view
+        stays in front until a fetch actually succeeds.
         """
         if self.library_browser is None or not self._native_ui_requested():
             return
-        if self._native_ui_active():
+        if self._native_ui_active() or self.library_browser.is_loading():
             return
 
+        if self.api_client.has_token():
+            self.library_browser.refresh()
+            return
+
+        self._try_provision_api_token()
+
+    def _page_ready_for_token(self) -> bool:
+        """Return True when the web view shows a Gameyfin page past login."""
         url = self.browser.url()
         if url.host() != self.custom_page.main_host:
-            # Mid SSO redirect: API calls run in the page, so they would go to
+            # Mid SSO redirect: the call runs in the page, so it would go to
             # the identity provider's host instead of Gameyfin
-            self._native_probe_timer.start()
-            return
-
+            return False
         path = url.path()
-        if path.startswith("/login") or path.startswith("/setup"):
-            # Still on the login page — keep polling, the redirect may be client-side
+        return not path.startswith(("/login", "/setup", "/logout"))
+
+    def _try_provision_api_token(self) -> None:
+        """Create an API token from the logged-in web view, or wait for login."""
+        if self._provisioning_token:
+            return
+        if not self._page_ready_for_token():
+            # Still logging in — keep polling, the redirect may be client-side
+            self.show_login_view()
             self._native_probe_timer.start()
             return
 
+        # The call waits in a nested event loop; timers firing meanwhile must
+        # not start a second one (that would create two tokens)
+        self._provisioning_token = True
+        try:
+            token = provision_token(self.webview_rpc)
+        except GameyfinAuthError as e:
+            logger.debug("Not logged in yet, cannot create an API token: %s", e)
+            self.show_login_view()
+            self._native_probe_timer.start()
+            return
+        except (GameyfinApiError, WebViewRpcError, RuntimeError) as e:
+            # Polled every few seconds: log each distinct failure only once
+            if str(e) != self._last_token_error:
+                self._last_token_error = str(e)
+                logger.warning("Could not create a Gameyfin API token: %s", e)
+            self.show_login_view()
+            self._native_probe_timer.start()
+            return
+        finally:
+            self._provisioning_token = False
+
+        self._last_token_error = ""
+        self._token_unverified = True
+        self.api_token_store.save(token)
         self.library_browser.refresh()
 
+    def _current_auth_key(self) -> tuple[str, str | None]:
+        """Return the (server, token) pair the API client would use now."""
+        return (str(self.settings.get("GF_URL") or ""), self.api_token_store.get())
+
     def _on_native_library_loaded(self) -> None:
-        """Bring the native library forward now that the session is proven good."""
+        """Bring the native library forward now that the API accepted us."""
         if self.library_browser is None or not self._native_ui_requested():
             return
         self._native_probe_timer.stop()
         self._native_cookie_timer.stop()
+        self._native_auth_key = self._current_auth_key()
+        self._token_unverified = False
         self.main_stack.setCurrentWidget(self.library_browser)
 
     def _on_native_login_required(self) -> None:
-        """Show the web view for login and keep probing until it succeeds."""
-        self.show_login_view()
-        if self._native_ui_requested():
-            self._native_probe_timer.start()
+        """The API has no usable token: create one, or show the login page."""
+        if self._token_unverified:
+            # A token created moments ago was rejected too: creating yet another
+            # one would loop, so fall back to the web view and stop polling.
+            logger.error("The Gameyfin server rejected the API token it just issued; "
+                         "staying on the web view")
+            self._token_unverified = False
+            self._native_probe_timer.stop()
+            self.show_login_view()
+            return
+        if self.api_client is not None and self.api_client.has_token():
+            logger.warning("The Gameyfin server rejected the stored API token; creating a new one")
+            self.api_token_store.clear()
+        if not self._native_ui_requested():
+            self.show_login_view()
+            return
+        self._try_provision_api_token()
 
     # Kept as the name used by the load-finished hook and the settings toggle
     def _maybe_activate_native_ui(self) -> None:
@@ -684,6 +774,12 @@ class GameyfinWindow(QMainWindow):
 
         if self.library_browser is None:
             self._build_native_ui()
+
+        if (self._native_ui_active() and not self.library_browser.offline
+                and self._native_auth_key != self._current_auth_key()):
+            # Different server or token: what is on screen may not be ours.
+            # (Offline, the installed games stay up until the server is back.)
+            self.show_login_view()
 
         self._probe_native_ui()
         if not self._native_ui_active():
@@ -762,8 +858,14 @@ class GameyfinWindow(QMainWindow):
             return
 
         url = self.api_client.download_url(game.id, provider_key)
-        basename = sanitize_name(game.title)
         detail = self.library_browser.detail
+        try:
+            headers = self.api_client.auth_headers()
+        except GameyfinAuthError:
+            detail.cancel_download_animation()
+            self._on_native_login_required()
+            return
+        basename = sanitize_name(game.title)
         target_dir = self._resolve_download_target(basename)
         if target_dir is None:
             detail.cancel_download_animation()
@@ -779,6 +881,7 @@ class GameyfinWindow(QMainWindow):
             filename=f"{game.title}.zip",
             total_bytes=game.file_size,
             switch_tab=not animating,
+            headers=headers,
         )
 
     def _on_download_animation_finished(self) -> None:
@@ -965,19 +1068,6 @@ class GameyfinWindow(QMainWindow):
         if timer is not None and not self._native_ui_active():
             timer.start()
 
-    def _on_image_fetch_failed(self, _image_id: int, _message: str) -> None:
-        """Resync the mirrored cookie jar after an image fetch is rejected.
-
-        ``self._cookies`` is built incrementally from ``cookieAdded``/
-        ``cookieRemoved`` signals, which can silently miss a cookie rotated by
-        a background fetch/XHR (as opposed to a full page navigation). Image
-        fetches are the only requests exposed to that drift -- RPC calls run
-        inside the logged-in page and always see the real, current cookies.
-        Re-requesting every cookie nudges the store into re-emitting
-        ``cookieAdded`` for the current values, correcting the mirror.
-        """
-        self.profile.cookieStore().loadAllCookies()
-
     def _on_cookie_removed(self, cookie) -> None:
         """Remove a cookie from the internal cookie dict."""
         name = bytes(cookie.name()).decode('utf-8', errors='replace')
@@ -1015,17 +1105,20 @@ class GameyfinWindow(QMainWindow):
         return os.path.join(selected, zip_basename)
 
     def _start_download(self, url: str, target_dir: str, filename: str,
-                        total_bytes: int = 0, switch_tab: bool = True
+                        total_bytes: int = 0, switch_tab: bool = True,
+                        headers: dict[str, str] | None = None,
                         ) -> tuple[StreamDownloadWorker, dict[str, Any]]:
         """Queue a streaming download in the Downloads tab and switch to it.
 
         Args:
-            url: The download URL (cookies from the web profile are attached).
+            url: The download URL.
             target_dir: Directory to extract into.
             filename: Display name for the download row.
             total_bytes: Known total size, or 0 when unknown.
             switch_tab: Show the Downloads tab now (False when the caller
                 switches later itself).
+            headers: Request headers for an API download (the API key). Without
+                them the web profile's cookies are attached instead.
 
         Returns:
             The worker driving the download and its history record.
@@ -1043,8 +1136,9 @@ class GameyfinWindow(QMainWindow):
             record["game_id"] = game_id
         bandwidth_limit = self.settings.get("GF_BANDWIDTH_LIMIT") or 0
         worker = StreamDownloadWorker(
-            url, target_dir, dict(self._cookies),
-            estimated_total=total_bytes, bandwidth_limit=bandwidth_limit
+            url, target_dir, {} if headers else dict(self._cookies),
+            estimated_total=total_bytes, bandwidth_limit=bandwidth_limit,
+            headers=headers,
         )
         self.download_manager.add_download(worker, record)
         if switch_tab:
@@ -1116,10 +1210,6 @@ class GameyfinWindow(QMainWindow):
                         page.set_restricted_host(new_host)
                     else:
                         page.set_main_host(new_host)
-
-            if self.api_client is not None:
-                # A different server may use a different CSRF scheme
-                self.api_client.reset_csrf()
 
         # 3. Update Icon
         app_icon = get_effective_icon(

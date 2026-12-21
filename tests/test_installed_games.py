@@ -33,6 +33,8 @@ class TestGameIdFromUrl:
         ("http://srv/download/7?provider=fs", 7),
         ("https://srv:8080/download/123", 123),
         ("http://srv/download/42/", 42),
+        ("http://srv/v1/games/9/download?provider=fs", 9),
+        ("http://srv/v1/games/9/images/3", None),
         ("http://srv/images/cover/7", None),
         ("http://srv/download/abc", None),
         ("", None),
